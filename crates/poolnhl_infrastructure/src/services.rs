@@ -9,6 +9,8 @@ use poolnhl_interface::draft::service::DraftServiceHandle;
 use poolnhl_interface::errors::Result;
 use poolnhl_interface::players::service::PlayersServiceHandle;
 use poolnhl_interface::pool::service::PoolServiceHandle;
+use poolnhl_interface::push::service::PushServiceHandle;
+use poolnhl_interface::reminders::ReminderServiceHandle;
 use poolnhl_interface::survivor::service::SurvivorServiceHandle;
 
 pub mod daily_leaders_service;
@@ -19,6 +21,8 @@ pub mod nhl_schedule_service;
 pub mod players_service;
 pub mod pool_scoring_service;
 pub mod pool_service;
+pub mod push_service;
+pub mod reminder_service;
 pub mod survivor_service;
 
 use daily_leaders_service::MongoDailyLeadersService;
@@ -29,6 +33,8 @@ use nhl_schedule_service::NhlScheduleService;
 use players_service::MongoPlayersService;
 use pool_scoring_service::PoolScoringService;
 use pool_service::MongoPoolService;
+use push_service::MongoPushService;
+use reminder_service::Reminders;
 use survivor_service::MongoSurvivorService;
 #[derive(FromRef, Clone)]
 pub struct ServiceRegistry {
@@ -38,8 +44,18 @@ pub struct ServiceRegistry {
     pub daily_leaders_service: DailyLeadersServiceHandle,
     pub pool_scoring_service: PoolScoringService,
     pub survivor_service: SurvivorServiceHandle,
+    pub push_service: PushServiceHandle,
+    pub reminder_service: ReminderServiceHandle,
 
     pub cached_keys: Arc<CachedJwks>,
+
+    /// The shared secret the scheduled jobs present, when one is configured.
+    ///
+    /// Beside `cached_keys` because it is the same kind of thing — what a
+    /// caller is checked against — for the caller that is a timer rather than
+    /// a person. `None` means this deployment runs no jobs, and the job
+    /// endpoints refuse everybody. See [`crate::jobs`].
+    pub jobs_token: Option<String>,
 }
 
 impl ServiceRegistry {
@@ -47,6 +63,8 @@ impl ServiceRegistry {
         db: DatabaseConnection,
         cached_jwks: Arc<CachedJwks>,
         redis_uri: &str,
+        push: &crate::settings::Push,
+        jobs_token: Option<String>,
     ) -> Result<Self> {
         // Draft rooms state is shared across instances through redis: pub/sub
         // for the room broadcasts, hashes for the room membership/presence.
@@ -75,6 +93,16 @@ impl ServiceRegistry {
             cached_jwks.clone(),
             draft_state,
         ));
+        // Notifications. Built whether or not a key is configured: without one
+        // it answers "this deployment sends none", which is what the screen
+        // reads before it asks anybody for permission.
+        let push_service = Arc::new(MongoPushService::new(db.clone(), push));
+        // Who to remind is the pool types' to say; this sends what they find.
+        let reminder_service = Arc::new(Reminders::new(
+            survivor_service.clone(),
+            pool_service.clone(),
+            push_service.clone(),
+        ));
         let daily_leaders_service = Arc::new(MongoDailyLeadersService::new(db));
 
         Ok(Self {
@@ -84,7 +112,10 @@ impl ServiceRegistry {
             daily_leaders_service,
             pool_scoring_service,
             survivor_service,
+            push_service,
+            reminder_service,
             cached_keys: cached_jwks.clone(),
+            jobs_token,
         })
     }
 }

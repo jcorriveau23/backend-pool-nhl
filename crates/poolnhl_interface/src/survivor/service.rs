@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::errors::Result;
+use crate::reminders::SurvivorPickReminder;
 use crate::survivor::model::{SurvivorPool, SurvivorPoolShort, SurvivorStandings};
 use crate::survivor::picks::{SurvivorPickOptions, SurvivorPickView};
 use crate::survivor::requests::{
@@ -138,6 +140,18 @@ pub trait SurvivorService {
     /// The standings, aggregated server-side so a pool of hundreds does not ship
     /// every pick to the browser to be counted there.
     async fn get_standings(&self, pool_name: &str) -> Result<SurvivorStandings>;
+
+    /// Everybody due a reminder to pick, across every pool with a date being
+    /// played on `today`.
+    ///
+    /// For the reminder job. It reads; it sends nothing and records nothing —
+    /// whether a reminder was already sent is the push side's ledger, not a
+    /// question for the pool.
+    async fn pick_reminders_due(
+        &self,
+        today: NaiveDate,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<SurvivorPickReminder>>;
 }
 
 pub type SurvivorServiceHandle = Arc<dyn SurvivorService + Send + Sync>;

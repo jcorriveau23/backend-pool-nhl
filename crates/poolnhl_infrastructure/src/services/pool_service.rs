@@ -12,11 +12,13 @@ use mongodb::{Collection, IndexModel};
 use poolnhl_interface::clock::pool_today;
 use poolnhl_interface::errors::AppError;
 
+use chrono::NaiveDate;
 use poolnhl_interface::errors::Result;
 use poolnhl_interface::pool::model::{
     END_SEASON_DATE, POOL_CREATION_SEASON, Pool, PoolContext, PoolState, ProjectedPoolShort,
     START_SEASON_DATE, TradeStatus,
 };
+use poolnhl_interface::pool::reminders::{RosterDayPool, roster_day_reminders};
 use poolnhl_interface::pool::requests::{
     AddPlayerRequest, CompleteProtectionRequest, ConfirmTradeRequest, CreateTradeRequest,
     DeleteTradeRequest, DropAddPlayerRequest, FillSpotRequest, GenerateDynastyRequest,
@@ -27,6 +29,7 @@ use poolnhl_interface::pool::requests::{
 };
 use poolnhl_interface::pool::scoring::DailyRosterPoints;
 use poolnhl_interface::pool::service::PoolService;
+use poolnhl_interface::reminders::RosterDayReminder;
 
 use crate::database_connection::DatabaseConnection;
 use crate::database_connection::{bson_err, mongo_err};
@@ -927,5 +930,42 @@ impl PoolService for MongoPoolService {
             pool.date_updated,
         )
         .await
+    }
+
+    async fn roster_day_reminders_due(
+        &self,
+        move_date: NaiveDate,
+    ) -> Result<Vec<RosterDayReminder>> {
+        let date = move_date.format("%Y-%m-%d").to_string();
+
+        // Matched in the query — an array field equals a value when any of its
+        // elements does — and projected down to the few fields the rule reads,
+        // since a pool document carries every roster and every day's lineup.
+        let options = FindOptions::builder()
+            .projection(doc! {
+                "name": 1,
+                "owner": 1,
+                "participants": 1,
+                "status": 1,
+                "season_start": 1,
+                "settings.roster_modification_date": 1,
+            })
+            .build();
+
+        let cursor = self
+            .collection
+            .clone_with_type::<RosterDayPool>()
+            .find(
+                doc! {"status": "InProgress", "settings.roster_modification_date": &date},
+                options,
+            )
+            .await
+            .map_err(mongo_err)?;
+        let pools: Vec<RosterDayPool> = cursor.try_collect().await.map_err(mongo_err)?;
+
+        Ok(pools
+            .iter()
+            .flat_map(|pool| roster_day_reminders(pool, move_date))
+            .collect())
     }
 }
