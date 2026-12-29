@@ -14,3 +14,8 @@ https://github.com/jcorriveau23/frontend-pool-nhl
 ## Run the serveur:
 
 - cargo run
+
+## Deploying
+
+- [Push notifications](docs/push-notifications-deploy.md) — generating the VAPID
+  key, putting it on the host, and verifying delivery on a real device.

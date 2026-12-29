@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::NaiveDate;
 
 use crate::errors::Result;
 use crate::pool::model::{Pool, ProjectedPoolShort};
@@ -14,6 +15,7 @@ use crate::pool::requests::{
     UpdateTradeRequest,
 };
 use crate::pool::scoring::DailyRosterPoints;
+use crate::reminders::RosterDayReminder;
 
 #[async_trait]
 pub trait PoolService {
@@ -75,6 +77,13 @@ pub trait PoolService {
         scores: &HashMap<String, HashMap<String, DailyRosterPoints>>,
     ) -> Result<Pool>;
     async fn generate_dynasty(&self, user_id: &str, req: GenerateDynastyRequest) -> Result<Pool>;
+
+    /// Everybody to tell that `move_date` is open for lineup changes, across
+    /// every pool that allows them on it. For the reminder job; reads only.
+    async fn roster_day_reminders_due(
+        &self,
+        move_date: NaiveDate,
+    ) -> Result<Vec<RosterDayReminder>>;
 }
 
 pub type PoolServiceHandle = Arc<dyn PoolService + Send + Sync>;

@@ -19,7 +19,7 @@
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use futures::stream::TryStreamExt;
 use mongodb::bson::{Document, doc, to_bson};
 use mongodb::options::{FindOneAndUpdateOptions, IndexOptions, ReturnDocument};
@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use poolnhl_interface::clock::current_game_day;
 use poolnhl_interface::errors::{AppError, Result};
+use poolnhl_interface::reminders::SurvivorPickReminder;
 use poolnhl_interface::survivor::model::{
     DateClock, PickOutcome, RevealedPick, SurvivorPool, SurvivorPoolShort, SurvivorStandingRow,
     SurvivorStandings, UsedTeam, WeekStatus, available_team_ids, is_blocked, plan_pick,
@@ -37,6 +38,7 @@ use poolnhl_interface::survivor::picks::{
     SurvivorGame, SurvivorGameState, SurvivorPick, SurvivorPickOptions, SurvivorPickView,
     date_has_begun, decided_teams, pick_window_closed, teams_closed_to_picks,
 };
+use poolnhl_interface::survivor::reminders::{pick_reminder_is_due, pick_reminders};
 use poolnhl_interface::survivor::requests::{
     AddSurvivorParticipantRequest, JoinSurvivorRequest, LeaveSurvivorRequest, MakePickRequest,
     ParticipantLinkRequest, RenameSurvivorParticipantRequest, RequestParticipantLinkRequest,
@@ -208,6 +210,18 @@ impl MongoSurvivorService {
                 doc! {"pool_name": pool_name, "participant_id": participant_id},
                 None,
             )
+            .await
+            .map_err(mongo_err)?;
+
+        cursor.try_collect().await.map_err(mongo_err)
+    }
+
+    /// Every pick in a pool, any date. What a reminder needs to know which
+    /// teams each participant has already used.
+    async fn pool_picks(&self, pool_name: &str) -> Result<Vec<SurvivorPick>> {
+        let cursor = self
+            .picks
+            .find(doc! {"pool_name": pool_name}, None)
             .await
             .map_err(mongo_err)?;
 
@@ -456,7 +470,10 @@ fn week_index(pool: &SurvivorPool, week: u16) -> Result<usize> {
 ///
 /// The index is how the rules of the game are enforced, so hitting one is an
 /// expected outcome with a message for the participant — not a 500.
-fn is_duplicate_key(error: &mongodb::error::Error) -> bool {
+///
+/// Shared with the push service, which has its own unique index and the same
+/// need to tell a rule from a fault.
+pub(crate) fn is_duplicate_key(error: &mongodb::error::Error) -> bool {
     use mongodb::error::{ErrorKind, WriteFailure};
 
     match error.kind.as_ref() {
@@ -1306,5 +1323,61 @@ impl SurvivorService for MongoSurvivorService {
             winners: pool.winners.clone(),
             date_clocks,
         })
+    }
+
+    async fn pick_reminders_due(
+        &self,
+        today: NaiveDate,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<SurvivorPickReminder>> {
+        let today = today.format("%Y-%m-%d").to_string();
+
+        // Only pools with a date being played today that is still open. Every
+        // other pool is skipped here, before anything is asked of the league.
+        let cursor = self
+            .pools
+            .find(
+                doc! {
+                    "status": {"$ne": "Final"},
+                    "weeks": {"$elemMatch": {"pick_date": &today, "status": "Open"}},
+                },
+                None,
+            )
+            .await
+            .map_err(mongo_err)?;
+        let pools: Vec<SurvivorPool> = cursor.try_collect().await.map_err(mongo_err)?;
+
+        if pools.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // One date, so one reading of the feed for every pool — and the same
+        // cached reading the pick screen is serving that morning.
+        let games = self.date_games(&today).await?;
+        if !pick_reminder_is_due(&games, now) {
+            return Ok(Vec::new());
+        }
+        let started = teams_closed_to_picks(&games, now);
+
+        let mut reminders = Vec::new();
+        for pool in &pools {
+            let Some(week) = pool
+                .weeks
+                .iter()
+                .find(|week| week.pick_date == today && matches!(week.status, WeekStatus::Open))
+                .map(|week| week.week)
+            else {
+                continue;
+            };
+
+            let eligible = self.eligible_teams(pool, week).await?;
+            let picks = self.pool_picks(&pool.name).await?;
+
+            reminders.extend(pick_reminders(
+                pool, week, &picks, &eligible, &started, &games, now,
+            ));
+        }
+
+        Ok(reminders)
     }
 }

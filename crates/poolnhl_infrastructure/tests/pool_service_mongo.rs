@@ -388,3 +388,53 @@ async fn update_pooler_name_persists_the_new_name_for_the_owner_only() {
 
     cleanup(&collection, &pool_name).await;
 }
+
+#[tokio::test]
+#[ignore = "needs a running mongo"]
+async fn roster_day_reminders_come_from_the_pools_open_on_that_date() {
+    let (service, collection) = service_and_collection().await;
+    let open_name = unique_pool_name("roster-day-open");
+    let closed_name = unique_pool_name("roster-day-closed");
+
+    // Opens 2025-12-01, with a spot the owner keeps for somebody.
+    let mut open = in_progress_pool(&open_name);
+    open.season_start = "2025-10-07".to_string();
+    open.settings.roster_modification_date =
+        vec!["2025-11-01".to_string(), "2025-12-01".to_string()];
+    open.participants.push(PoolUser {
+        id: "spot-1".to_string(),
+        name: "Marc".to_string(),
+        is_owned: false,
+    });
+    collection.insert_one(&open, None).await.unwrap();
+
+    // Opens on another date only.
+    let mut closed = in_progress_pool(&closed_name);
+    closed.season_start = "2025-10-07".to_string();
+    closed.settings.roster_modification_date = vec!["2025-12-15".to_string()];
+    collection.insert_one(&closed, None).await.unwrap();
+
+    let due = service
+        .roster_day_reminders_due(chrono::NaiveDate::from_ymd_opt(2025, 12, 1).unwrap())
+        .await
+        .unwrap();
+
+    // Other tests share the database, so only this test's pools are looked at.
+    let mut ours: Vec<(String, String)> = due
+        .into_iter()
+        .filter(|reminder| reminder.pool_name == open_name || reminder.pool_name == closed_name)
+        .map(|reminder| (reminder.pool_name, reminder.user_id))
+        .collect();
+    ours.sort();
+
+    assert_eq!(
+        ours,
+        vec![
+            (open_name.clone(), OWNER.to_string()),
+            (open_name.clone(), USER_2.to_string()),
+        ]
+    );
+
+    cleanup(&collection, &open_name).await;
+    cleanup(&collection, &closed_name).await;
+}
